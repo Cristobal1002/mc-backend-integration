@@ -28,6 +28,11 @@ ParametrizationModel.init({
         allowNull: false,
         defaultValue: false
     },
+    amount_difference_margin: {
+        type: DataTypes.DECIMAL(10, 2),
+        allowNull: false,
+        defaultValue: 0
+    },
     is_active: {
         type: DataTypes.BOOLEAN,
         defaultValue: false,

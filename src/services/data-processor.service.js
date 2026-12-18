@@ -4,6 +4,7 @@ import { DateTime } from "luxon";
 import { Op } from 'sequelize';
 import { createSaleInvoice, getTaxesByName, setItemDataForInvoice } from "./siigo.service.js";
 import { serializeErrorForDb, buildValidationErrorSummary } from "../utils/error-serializer.utils.js";
+import { tryBuildAdjustedSiigoBody } from "../utils/amount-reconcile.utils.js";
 
 export const getHioposLote = async (type, filter, isManual = false, runSync = false, jobId = null) => {
     let lote;
@@ -711,9 +712,20 @@ const purchaseInvoiceSync = async (data = null) => {
         for (const invoice of invoices) {
             //console.log('Factura para enviar de compras:', invoice.siigo_body)
             try {
-                const creation = await siigoService.createPurchaseInvoice(invoice.siigo_body);
-                if (creation) {
-                    await model.TransactionModel.update({ status: 'success', siigo_response: creation }, { where: { id: invoice.id } });
+                const result = await createInvoiceWithAmountRetry({
+                    type: 'purchases',
+                    siigoBody: invoice.siigo_body,
+                });
+                if (result.creation) {
+                    await model.TransactionModel.update(
+                        {
+                            status: 'success',
+                            siigo_response: result.creation,
+                            siigo_body: result.siigoBody,
+                            error: null,
+                        },
+                        { where: { id: invoice.id } }
+                    );
                 }
                 // Esperar antes de procesar la siguiente factura
                 await delay(rateLimitDelay);
@@ -730,6 +742,53 @@ const purchaseInvoiceSync = async (data = null) => {
     }
 };
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+const getAmountDifferenceMargin = async (type) => {
+    try {
+        const params = await parametrizationService.getParametrizationData();
+        const row = params?.data?.find((param) => param.type === type);
+        const margin = Number(row?.amount_difference_margin ?? 0);
+        return Number.isFinite(margin) ? margin : 0;
+    } catch (error) {
+        console.warn('[AMOUNT MARGIN] No se pudo leer el margen de diferencia:', error.message);
+        return 0;
+    }
+};
+
+/**
+ * Crea la factura en Siigo. Si falla por diferencia de monto y el descuadre
+ * está dentro del margen parametrizado, ajusta el pago y reintenta una vez.
+ */
+const createInvoiceWithAmountRetry = async ({ type, siigoBody }) => {
+    const createFn = type === 'sales'
+        ? siigoService.createSaleInvoice
+        : siigoService.createPurchaseInvoice;
+
+    try {
+        const creation = await createFn(siigoBody);
+        return { creation, siigoBody, adjusted: false };
+    } catch (firstError) {
+        const margin = await getAmountDifferenceMargin(type);
+        const adjustment = tryBuildAdjustedSiigoBody({
+            error: firstError,
+            siigoBody,
+            margin,
+        });
+
+        if (!adjustment) {
+            throw firstError;
+        }
+
+        console.warn(
+            `[AMOUNT MARGIN] ${type}: diferencia ${adjustment.difference} ` +
+            `(pagos ${adjustment.paymentsTotal} vs total ${adjustment.expectedTotal}). ` +
+            `Ajustando pago y reintentando.`
+        );
+
+        const creation = await createFn(adjustment.siigoBody);
+        return { creation, siigoBody: adjustment.siigoBody, adjusted: true };
+    }
+};
 
 
 export const salesValidator = async (data = null) => {
@@ -1265,9 +1324,20 @@ const saleInvoiceSync = async (data = null) => {
 
         for (const invoice of invoices) {
             try {
-                const creation = await siigoService.createSaleInvoice(invoice.siigo_body);
-                if (creation) {
-                    await model.TransactionModel.update({ status: 'success', siigo_response: creation }, { where: { id: invoice.id } });
+                const result = await createInvoiceWithAmountRetry({
+                    type: 'sales',
+                    siigoBody: invoice.siigo_body,
+                });
+                if (result.creation) {
+                    await model.TransactionModel.update(
+                        {
+                            status: 'success',
+                            siigo_response: result.creation,
+                            siigo_body: result.siigoBody,
+                            error: null,
+                        },
+                        { where: { id: invoice.id } }
+                    );
                 }
                 // Esperar antes de procesar la siguiente factura
                 await delay(rateLimitDelay);
@@ -1411,17 +1481,16 @@ export const updateTransaction = async (id, data) => {
         let creation;
 
         try {
-            if (type === 'sales') {
-                creation = await siigoService.createSaleInvoice(data);
-            } else if (type === 'purchases') {
-                creation = await siigoService.createPurchaseInvoice(data);
-            } else {
+            if (type !== 'sales' && type !== 'purchases') {
                 throw new Error(`Tipo de transacción desconocido: ${type}`);
             }
 
+            const result = await createInvoiceWithAmountRetry({ type, siigoBody: data });
+            creation = result.creation;
+
             // Paso 4: Si todo va bien, actualizar status a success
             await model.TransactionModel.update(
-                { status: 'success', siigo_response: creation },
+                { status: 'success', siigo_response: creation, siigo_body: result.siigoBody, error: null },
                 { where: { id } }
             );
 

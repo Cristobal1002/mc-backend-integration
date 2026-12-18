@@ -30,6 +30,13 @@ export default async () => {
     // Crear usuario power_user si no existe y actualizar existentes
     await seedPowerUser();
 
+    try {
+        const { ensureParametrizationColumns } = await import('../utils/schema-ensure.utils.js');
+        await ensureParametrizationColumns();
+    } catch (error) {
+        console.warn('⚠️  No se pudo asegurar columnas de parametrización:', error.message);
+    }
+
     // Inicializar servicio de email (verifica conexión)
     try {
         const { initializeEmailService } = await import('../services/email.service.js');
